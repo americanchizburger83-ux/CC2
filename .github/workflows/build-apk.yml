@@ -1,0 +1,136 @@
+name: Build APK
+
+# Сборка Android APK (debug, подписан отладочным ключом) для Bodycam Strike.
+# Куда положить файл: <корень репозитория>/.github/workflows/build-apk.yml
+# Запуск: вкладка Actions -> Build APK -> Run workflow (или любой push в main/master).
+# Готовый APK: страница запуска -> раздел Artifacts -> bodycam-strike-apk.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.3.0"   # версия движка; при желании поменяйте (например 4.4.1)
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Найти папку проекта (где лежит project.godot)
+        run: |
+          P=$(find . -name project.godot -not -path "./.git/*" | head -1)
+          if [ -z "$P" ]; then echo "project.godot не найден"; exit 1; fi
+          echo "PROJECT_DIR=$(dirname "$P")" >> "$GITHUB_ENV"
+          echo "Проект: $(dirname "$P")"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Установить Godot и шаблоны экспорта
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: true
+
+      - name: Установить компоненты Android SDK
+        run: |
+          export SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmdline-tools;latest" > /dev/null
+
+      - name: Создать отладочный ключ
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" > /dev/null
+
+      - name: Настроить редактор Godot для Android
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          for f in editor_settings-4.tres editor_settings-${GODOT_VERSION%.*}.tres; do
+          cat > "$HOME/.config/godot/$f" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+          # редактор читает файл без отступов — убираем ведущие пробелы
+          sed -i 's/^ *//' "$HOME"/.config/godot/editor_settings-*.tres
+
+      - name: Подготовить проект (пресет экспорта, сжатие текстур)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          # для мобильного экспорта нужно сжатие ETC2/ASTC
+          if ! grep -q "import_etc2_astc" project.godot; then
+            sed -i '/^\[rendering\]/a textures/vram_compression/import_etc2_astc=true' project.godot
+          fi
+          cat > export_presets.cfg <<'EOF'
+          [preset.0]
+
+          name="Android"
+          platform="Android"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          encrypt_pck=false
+          encrypt_directory=false
+
+          [preset.0.options]
+
+          gradle_build/use_gradle_build=false
+          gradle_build/export_format=0
+          architectures/armeabi-v7a=false
+          architectures/arm64-v8a=true
+          architectures/x86=false
+          architectures/x86_64=false
+          version/code=1
+          version/name="1.0"
+          package/unique_name="com.bodycam.strike"
+          package/name="Bodycam Strike"
+          package/signed=true
+          launcher_icons/main_192x192="res://icons/main_192.png"
+          launcher_icons/adaptive_foreground_432x432="res://icons/fg_432.png"
+          launcher_icons/adaptive_background_432x432="res://icons/bg_432.png"
+          screen/immersive_mode=true
+          screen/support_small=true
+          screen/support_normal=true
+          screen/support_large=true
+          screen/support_xlarge=true
+          EOF
+          sed -i 's/^ *//' export_presets.cfg
+
+      - name: Импорт ресурсов и кэша классов
+        run: |
+          godot --headless --path "$PROJECT_DIR" --import || true
+          godot --headless --path "$PROJECT_DIR" --import || true
+
+      - name: Экспорт APK
+        run: |
+          mkdir -p build
+          godot --headless --path "$PROJECT_DIR" --export-debug "Android" "$GITHUB_WORKSPACE/build/bodycam_strike.apk"
+          ls -la build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bodycam-strike-apk
+          path: build/bodycam_strike.apk
